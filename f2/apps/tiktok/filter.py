@@ -1,11 +1,56 @@
 # path: f2/apps/tiktok/filter.py
 
-from typing import List, Optional
+from typing import Any, List, Optional
+from urllib.parse import urlparse
 
 from f2.utils.json.escape import unescape_json
 from f2.utils.json.filter import JSONModel, filter_to_list
 from f2.utils.string.formatter import replaceT
 from f2.utils.time.timestamp import timestamp_2_str
+
+
+def _extract_fallback_play_urls(raw_video: Any) -> List[str]:
+    """从 video.bitrateInfo 按码率降序提取 www.tiktok.com 备用播放链接并去重"""
+    if not isinstance(raw_video, dict):
+        return []
+    bitrate_info = raw_video.get("bitrateInfo")
+    if not isinstance(bitrate_info, list):
+        return []
+
+    indexed: List[tuple[int, int, dict[str, Any]]] = []
+    for idx, entry in enumerate(bitrate_info):
+        if not isinstance(entry, dict):
+            continue
+        raw_bitrate = entry.get("Bitrate")
+        try:
+            bitrate = int(raw_bitrate) if raw_bitrate is not None else 0
+        except (TypeError, ValueError):
+            bitrate = 0
+        indexed.append((bitrate, idx, entry))
+
+    indexed.sort(key=lambda item: (-item[0], item[1]))
+
+    urls: List[str] = []
+    seen: set[str] = set()
+    for _bitrate, _idx, entry in indexed:
+        play_addr = entry.get("PlayAddr")
+        if not isinstance(play_addr, dict):
+            continue
+        url_list = play_addr.get("UrlList")
+        if not isinstance(url_list, list):
+            continue
+        for candidate in url_list:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            parsed = urlparse(candidate)
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.netloc.lower() == "www.tiktok.com"
+                and candidate not in seen
+            ):
+                seen.add(candidate)
+                urls.append(candidate)
+    return urls
 
 
 class UserProfileFilter(JSONModel):
@@ -336,6 +381,13 @@ class UserPostFilter(JSONModel):
     @property
     def video_playAddr(self):
         return self._get_list_attr_value("$.itemList[*].video.playAddr")
+
+    @property
+    def video_fallback_playAddr(self) -> List[List[str]]:
+        videos = self._get_list_attr_value("$.itemList[*].video")
+        if not isinstance(videos, list):
+            return []
+        return [_extract_fallback_play_urls(v) for v in videos]
 
     @property
     def video_definition(self):
@@ -807,6 +859,13 @@ class PostSearchFilter(JSONModel):
     @property
     def video_playAddr(self):
         return self._get_list_attr_value("$.item_list[*].video.playAddr")
+
+    @property
+    def video_fallback_playAddr(self) -> List[List[str]]:
+        videos = self._get_list_attr_value("$.item_list[*].video")
+        if not isinstance(videos, list):
+            return []
+        return [_extract_fallback_play_urls(v) for v in videos]
 
     @property
     def video_duration(self):
