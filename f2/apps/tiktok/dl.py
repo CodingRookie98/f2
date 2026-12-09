@@ -1,10 +1,16 @@
 # path: f2/apps/tiktok/dl.py
 
 import asyncio
+import contextlib
+import re
 from datetime import datetime
-from typing import Any, Union
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import aiofiles  # type: ignore
+import httpx
 from rich.live import Live
+from rich.progress import TaskID
 from rich.rule import Rule
 
 from f2.apps.tiktok.db import AsyncUserDB
@@ -14,8 +20,13 @@ from f2.dl.base_downloader import BaseDownloader
 from f2.exceptions.conf_exceptions import ConfError
 from f2.i18n.translator import _
 from f2.log.logger import logger
+from f2.utils.core.run_report import record_completed_download
+from f2.utils.core.signal import SignalManager
+from f2.utils.http.utils import trim_filename
 from f2.utils.time.filter import filter_by_date_interval
 from f2.utils.time.timestamp import get_timestamp, parse_interval, timestamp_2_str
+
+_CONTENT_RANGE_PATTERN = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)")
 
 
 class TiktokDownloader(BaseDownloader):
@@ -33,6 +44,9 @@ class TiktokDownloader(BaseDownloader):
         parse_interval(kwargs.get("interval"))
 
         super().__init__(kwargs)
+        self._fallback_urls_by_target: Dict[Path, List[str]] = {}
+        self._prefer_cookieless_fallback = False
+        self._logged_cookieless_switch = False
 
     async def save_last_aweme_id(self, secUid: str, aweme_id: str) -> None:
         """
@@ -45,6 +59,176 @@ class TiktokDownloader(BaseDownloader):
 
         async with AsyncUserDB("tiktok_users.db") as db:
             await db.update_user_info(secUid=secUid, last_aweme_id=aweme_id)
+
+    def _build_cookieless_client(self) -> httpx.AsyncClient:
+        cookieless_headers = {
+            k: v for k, v in self.headers.items() if k.lower() != "cookie"
+        }
+        return httpx.AsyncClient(
+            headers=cookieless_headers,
+            mounts=self._create_mount(async_mode=True),
+            trust_env=self._trust_env(),
+            verify=self._verify,
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=30.0),
+        )
+
+    @staticmethod
+    def _parse_fallback_content_range(
+        response: httpx.Response,
+    ) -> Tuple[Optional[int], int]:
+        raw = response.headers.get("Content-Range", "")
+        match = _CONTENT_RANGE_PATTERN.match(raw)
+        if not match:
+            return None, 0
+        start = int(match.group(1))
+        total = int(match.group(3)) if match.group(3) != "*" else 0
+        return start, total
+
+    async def _download_cookieless_fallback(
+        self, task_id: TaskID, fallback_urls: Sequence[str], full_path: Path
+    ) -> bool:
+        async with self.semaphore:
+            try:
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                await self._record_local_file_error(task_id, full_path, exc)
+                return False
+
+            tmp_path = full_path.with_suffix(".tmp")
+            async with self._build_cookieless_client() as client:
+                for url in fallback_urls:
+                    for attempt in range(2):
+                        if SignalManager.is_shutdown_signaled():
+                            return False
+                        start_byte = tmp_path.stat().st_size if tmp_path.exists() else 0
+                        req_headers = (
+                            {"Range": f"bytes={start_byte}-"} if start_byte > 0 else {}
+                        )
+                        expected_size = 0
+                        try:
+                            async with client.stream(
+                                "GET", url, headers=req_headers
+                            ) as response:
+                                status_code = response.status_code
+                                if status_code not in (200, 206):
+                                    logger.debug(
+                                        f"无 Cookie 备用链路返回 HTTP {status_code}：{full_path.name}"
+                                    )
+                                    break
+
+                                if status_code == 206:
+                                    range_start, total = (
+                                        self._parse_fallback_content_range(response)
+                                    )
+                                    if (
+                                        start_byte > 0
+                                        and range_start is not None
+                                        and range_start != start_byte
+                                    ):
+                                        tmp_path.unlink(missing_ok=True)
+                                        start_byte = 0
+                                    expected_size = total
+                                else:
+                                    if start_byte > 0:
+                                        tmp_path.unlink(missing_ok=True)
+                                        start_byte = 0
+                                    raw_cl = response.headers.get("Content-Length")
+                                    expected_size = (
+                                        int(raw_cl)
+                                        if raw_cl and raw_cl.isdigit()
+                                        else 0
+                                    )
+
+                                await self.progress.update(
+                                    task_id,
+                                    completed=start_byte,
+                                    total=expected_size or None,
+                                )
+                                async with aiofiles.open(
+                                    tmp_path, "ab" if start_byte else "wb"
+                                ) as handle:
+                                    async for chunk in response.aiter_bytes(65536):
+                                        if SignalManager.is_shutdown_signaled():
+                                            break
+                                        if not chunk:
+                                            continue
+                                        await handle.write(chunk)
+                                        await self.progress.update(
+                                            task_id,
+                                            advance=len(chunk),
+                                            total=expected_size or None,
+                                        )
+                        except (httpx.HTTPError, OSError) as exc:
+                            logger.debug(
+                                f"无 Cookie 备用链路尝试 {attempt + 1}/2 失败 ({full_path.name})：{exc}"
+                            )
+                            if attempt == 0:
+                                await asyncio.sleep(1.0)
+                            continue
+
+                        if tmp_path.exists():
+                            actual_size = tmp_path.stat().st_size
+                            if actual_size > 0 and (
+                                expected_size == 0 or actual_size == expected_size
+                            ):
+                                try:
+                                    tmp_path.rename(full_path)
+                                except (FileExistsError, PermissionError):
+                                    tmp_path.replace(full_path)
+                                logger.info(
+                                    _("[green][  完成  ]：{0}[/green]").format(
+                                        full_path.name
+                                    )
+                                    + " (cookieless fallback)"
+                                )
+                                record_completed_download()
+                                await self.progress.update(
+                                    task_id,
+                                    description=_("[green][  完成  ]：[/green]"),
+                                    filename=trim_filename(full_path.name, 45),
+                                    state="completed",
+                                    visible=False,
+                                )
+                                return True
+
+                        with contextlib.suppress(OSError):
+                            tmp_path.unlink(missing_ok=True)
+            return False
+
+    async def download_file(
+        self,
+        task_id: TaskID,
+        urls: Union[str, List[str]],
+        full_path: Union[str, Path],
+    ) -> None:
+        target_path = self._ensure_path(full_path)
+        fallback_urls = self._fallback_urls_by_target.pop(target_path, None)
+        if not fallback_urls:
+            await super().download_file(task_id, urls, full_path)
+            return
+
+        if self._prefer_cookieless_fallback:
+            if await self._download_cookieless_fallback(
+                task_id, fallback_urls, target_path
+            ):
+                return
+            await super().download_file(task_id, urls, full_path)
+            return
+
+        await super().download_file(task_id, urls, full_path)
+        if target_path.is_file() and target_path.stat().st_size > 0:
+            return
+
+        if await self._download_cookieless_fallback(
+            task_id, fallback_urls, target_path
+        ):
+            self._prefer_cookieless_fallback = True
+            if not self._logged_cookieless_switch:
+                self._logged_cookieless_switch = True
+                logger.info(
+                    "TikTok 主链下载受阻，已通过无 Cookie 备用链路完成下载；后续视频将优先直走备用链路。"
+                )
 
     async def filter_aweme_datas_by_interval(
         self, aweme_datas: Union[list, dict], interval: str
@@ -234,9 +418,23 @@ class TiktokDownloader(BaseDownloader):
             )
 
             video_url = aweme_data_dict.get("video_playAddr")
-            if video_url is not None:
+            fallback_urls = [
+                u
+                for u in (aweme_data_dict.get("video_fallback_playAddr") or [])
+                if isinstance(u, str) and u
+            ]
+            if fallback_urls:
+                _fname, target_path = self._build_target(base_path, video_name, ".mp4")
+                self._fallback_urls_by_target[self._ensure_path(target_path)] = (
+                    fallback_urls
+                )
+            if video_url:
                 await self.initiate_download(
                     _("视频"), video_url, base_path, video_name, ".mp4"
+                )
+            elif fallback_urls:
+                await self.initiate_download(
+                    _("视频"), fallback_urls[0], base_path, video_name, ".mp4"
                 )
             else:
                 logger.warning(_("{0} 该作品没有视频链接，无法下载").format(aweme_id))
