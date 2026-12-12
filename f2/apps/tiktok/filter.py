@@ -9,43 +9,64 @@ from f2.utils.string.formatter import replaceT
 from f2.utils.time.timestamp import timestamp_2_str
 
 
-def _extract_fallback_play_urls(raw_video: Any) -> List[str]:
-    """从 video.bitrateInfo 按码率降序提取 www.tiktok.com 备用播放链接并去重"""
+def _to_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sort_bitrate_entries(raw_video: Any) -> List[tuple[int, int, List[str]]]:
+    """按分辨率面积（宽×高）降序、同分辨率按码率降序排列可用的 bitrateInfo 条目"""
     if not isinstance(raw_video, dict):
         return []
     bitrate_info = raw_video.get("bitrateInfo")
     if not isinstance(bitrate_info, list):
         return []
 
-    indexed: List[tuple[int, int, dict[str, Any]]] = []
+    ranked: List[tuple[int, int, int, List[str]]] = []
     for idx, entry in enumerate(bitrate_info):
         if not isinstance(entry, dict):
             continue
-        raw_bitrate = entry.get("Bitrate")
-        try:
-            bitrate = int(raw_bitrate) if raw_bitrate is not None else 0
-        except (TypeError, ValueError):
-            bitrate = 0
-        indexed.append((bitrate, idx, entry))
-
-    indexed.sort(key=lambda item: (-item[0], item[1]))
-
-    urls: List[str] = []
-    seen: set[str] = set()
-    for _bitrate, _idx, entry in indexed:
         play_addr = entry.get("PlayAddr")
         if not isinstance(play_addr, dict):
             continue
         url_list = play_addr.get("UrlList")
         if not isinstance(url_list, list):
             continue
-        for candidate in url_list:
-            if not isinstance(candidate, str) or not candidate:
-                continue
-            parsed = urlparse(candidate)
+        valid_urls = [
+            u
+            for u in url_list
+            if isinstance(u, str) and u and urlparse(u).scheme in ("http", "https")
+        ]
+        if not valid_urls:
+            continue
+        area = _to_int(play_addr.get("Width")) * _to_int(play_addr.get("Height"))
+        bitrate = _to_int(entry.get("Bitrate"))
+        ranked.append((-area, -bitrate, idx, valid_urls))
+
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [(-neg_area, -neg_br, urls) for neg_area, neg_br, _idx, urls in ranked]
+
+
+def _select_best_play_url(raw_video: Any) -> Optional[str]:
+    """优先返回最高分辨率与码率的播放链接，回退到 video.playAddr"""
+    if not isinstance(raw_video, dict):
+        return None
+    for _area, _bitrate, valid_urls in _sort_bitrate_entries(raw_video):
+        return valid_urls[0]
+    fallback = raw_video.get("playAddr")
+    return fallback if isinstance(fallback, str) else None
+
+
+def _extract_fallback_play_urls(raw_video: Any) -> List[str]:
+    """从 video.bitrateInfo 按分辨率与码率降序提取 www.tiktok.com 备用播放链接并去重"""
+    urls: List[str] = []
+    seen: set[str] = set()
+    for _area, _bitrate, valid_urls in _sort_bitrate_entries(raw_video):
+        for candidate in valid_urls:
             if (
-                parsed.scheme in ("http", "https")
-                and parsed.netloc.lower() == "www.tiktok.com"
+                urlparse(candidate).netloc.lower() == "www.tiktok.com"
                 and candidate not in seen
             ):
                 seen.add(candidate)
@@ -380,7 +401,10 @@ class UserPostFilter(JSONModel):
 
     @property
     def video_playAddr(self):
-        return self._get_list_attr_value("$.itemList[*].video.playAddr")
+        videos = self._get_list_attr_value("$.itemList[*].video")
+        if not isinstance(videos, list):
+            return []
+        return [_select_best_play_url(v) for v in videos]
 
     @property
     def video_fallback_playAddr(self) -> List[List[str]]:
@@ -705,7 +729,7 @@ class PostDetailFilter(JSONModel):
 
     @property
     def video_playAddr(self):
-        return self._get_attr_value("$.itemInfo.itemStruct.video.playAddr")
+        return _select_best_play_url(self._get_attr_value("$.itemInfo.itemStruct.video"))
 
     @property
     def video_definition(self):
@@ -858,7 +882,10 @@ class PostSearchFilter(JSONModel):
 
     @property
     def video_playAddr(self):
-        return self._get_list_attr_value("$.item_list[*].video.playAddr")
+        videos = self._get_list_attr_value("$.item_list[*].video")
+        if not isinstance(videos, list):
+            return []
+        return [_select_best_play_url(v) for v in videos]
 
     @property
     def video_fallback_playAddr(self) -> List[List[str]]:
